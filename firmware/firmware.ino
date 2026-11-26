@@ -21,16 +21,27 @@
  *   0x20 キー1つ       : [0x20][キー番号][配列（省略時JIS）]
  *   0x30 ジグラー      : [0x30][ON=1/OFF=0][間隔秒 uint16 LE]
  *   0x40 状態問い合わせ : [0x40]
+ *   0x52 登録用の鍵    : [0x52][slot 0/1][鍵 16バイト]   ← スマホが作った乱数。ドングルは保存しない
+ *   0x50 パスワード登録 : [0x50][slot][パスワード 最大18バイト]（直前の0x52の鍵で暗号化して保存。空なら消す）
+ *   0x51 パスワード入力 : [0x51][slot][Enter 0/1][配列][鍵 16バイト]（鍵で元に戻して打ち、すぐ消す）
  *  ドングル→スマホ（NOTIFY）
  *   0x81 合言葉の結果 / 0x82 断片の受領 / 0x83 進み具合 / 0x84 完了 / 0x85 停止
  *   0x86 ロック状態 / 0x87 ジグラー状態 / 0x88 エラー(1=未認証 2=入力中 3=容量オーバー 4=順番ずれ)
+ *   0x89 パスワードの結果 [0x89][slot][0=未登録 1=登録した 2=鍵が違う 3=消した 4=ページが古い]
+ *
+ * 【パスワード・PINの守り方】
+ *  ドングルには「暗号化したもの」だけを保存する（AES-128-CTR）。元に戻す鍵はスマホのブラウザにだけある。
+ *  だからドングルを拾われて中身を吸い出されても、パスワードは分からない。
  */
 
 #include <Arduino.h>
 #include "USB.h"
 #include "USBHIDKeyboard.h"
 #include <NimBLEDevice.h>
-#include <Preferences.h>   // パスワード・PINをドングル内（NVS）に保存する
+#include <Preferences.h>   // 暗号化したパスワード・PINをドングル内（NVS）に保存する
+#include <nvs_flash.h>
+#include "mbedtls/aes.h"
+#include "mbedtls/sha256.h"
 
 // ===================== ここは自分用に変える =====================
 #define PASSPHRASE   "change-me"     // 合言葉（19バイトまで。スマホで入れるものと同じにする）
@@ -125,6 +136,75 @@ uint32_t jigWaitMs = 60000;   // 次にF15を押すまでの待ち。毎回、�
 // ===== キー操作命令（BLE側で受けて loop で実行）=====
 volatile int pendingKey = -1;
 volatile uint8_t pendingKeyLayout = 0;
+
+// =====================================================================
+//  パスワード・PINの暗号化
+//  保存の形: [版=1][鍵の確認用 4バイト][IV 16バイト][暗号文]
+//  鍵そのものは保存しない。確認用4バイトは「違う鍵で、でたらめを打たない」ためだけに使う
+// =====================================================================
+#define SEC_MAX 40
+uint8_t regKey[2][16];            // 0x52 で届いた登録用の鍵（0x50 で使ったらすぐ消す）
+bool    regKeyOk[2] = { false, false };
+
+void keyCheck(const uint8_t* key, uint8_t out[4]) {
+  uint8_t in[21], h[32];
+  memcpy(in, "kbkey", 5); memcpy(in + 5, key, 16);
+  mbedtls_sha256(in, sizeof in, h, 0);
+  memcpy(out, h, 4);
+  memset(in, 0, sizeof in); memset(h, 0, sizeof h);
+}
+void aesCtr(const uint8_t* key, const uint8_t* iv, const uint8_t* in, uint8_t* out, size_t len) {
+  mbedtls_aes_context ctx; mbedtls_aes_init(&ctx);
+  mbedtls_aes_setkey_enc(&ctx, key, 128);
+  uint8_t nonce[16], stream[16]; size_t off = 0;
+  memcpy(nonce, iv, 16);
+  mbedtls_aes_crypt_ctr(&ctx, len, &off, nonce, stream, in, out);
+  mbedtls_aes_free(&ctx);
+  memset(stream, 0, sizeof stream); memset(nonce, 0, sizeof nonce);
+}
+void secName(uint8_t slot, char* k) { k[0] = 'e'; k[1] = '0' + slot; k[2] = 0; }
+bool secSave(uint8_t slot, const uint8_t* key, const uint8_t* pw, size_t n) {
+  if (n == 0 || n > SEC_MAX) return false;
+  uint8_t rec[21 + SEC_MAX];
+  rec[0] = 1;
+  keyCheck(key, rec + 1);
+  esp_fill_random(rec + 5, 16);
+  aesCtr(key, rec + 5, pw, rec + 21, n);
+  char k[3]; secName(slot, k);
+  Preferences pr; pr.begin("kbsec", false);
+  bool ok = pr.putBytes(k, rec, 21 + n) == 21 + n;
+  pr.end();
+  memset(rec, 0, sizeof rec);
+  return ok;
+}
+void secRemove(uint8_t slot) {
+  char k[3]; secName(slot, k);
+  Preferences pr; pr.begin("kbsec", false); pr.remove(k); pr.end();
+}
+// 0=未登録 1=OK（out に元のパスワード） 2=鍵が違う
+uint8_t secLoad(uint8_t slot, const uint8_t* key, uint8_t* out, size_t& len) {
+  uint8_t rec[21 + SEC_MAX]; size_t n = 0;
+  char k[3]; secName(slot, k);
+  Preferences pr;
+  if (pr.begin("kbsec", true)) { if (pr.isKey(k)) n = pr.getBytes(k, rec, sizeof rec); pr.end(); }
+  if (n < 22 || rec[0] != 1) return 0;
+  uint8_t chk[4]; keyCheck(key, chk);
+  if (memcmp(chk, rec + 1, 4) != 0) return 2;
+  len = n - 21;
+  aesCtr(key, rec + 5, rec + 21, out, len);
+  memset(rec, 0, sizeof rec);
+  return 1;
+}
+// 前の版は暗号化せずに保存していた（s0/s1）。見つけたら、保存場所ごと消して跡を残さない
+void wipeOldPlain() {
+  Preferences pr;
+  if (!pr.begin("kbsec", true)) return;
+  bool old = pr.isKey("s0") || pr.isKey("s1");
+  pr.end();
+  if (!old) return;
+  nvs_flash_deinit(); nvs_flash_erase(); nvs_flash_init();
+  Serial.println("[秘密] 前の版の保存（暗号化なし）を消しました。スマホで登録し直してください");
+}
 
 // =====================================================================
 //  通知（ドングル → スマホ）
@@ -412,7 +492,7 @@ void typeAll() {
   if (typeMode == 1) { flushAscii(); confirmKana(); }
   if (imeMode == 1 && inAscii) { tapRaw(K_HENKAN); delay(30); }   // IME を日本語入力に戻す
   if (numWasOff) tapRaw(K_NUMLOCK);   // NumLock を元に戻す
-  if (typeMode == 2) memset(textBuf, 0, 48);   // パスワード・PINを、メモリから消す
+  if (typeMode == 2) memset(textBuf, 0, SEC_MAX + 8);   // 元に戻したパスワード・PINを、メモリから消す
   Keyboard.releaseAll();
 
   typing = false;
@@ -489,6 +569,33 @@ void handleTestLine(const String& line) {
     Serial.println("@KOK");
     return;
   }
+  // 暗号化の試験: @E <slot> <鍵 32桁16進> <base64(パスワード)> 登録 / @D <slot> <鍵> <enter> <配列> 打つ / @X <slot> 消す
+  if (line.startsWith("@E ") || line.startsWith("@D ")) {
+    if (typing || startTyping) { Serial.println("@ENG busy"); return; }
+    int slot = 0, ent = 0, lay = 0; char hex[40] = {0}, rest[80] = {0};
+    bool isE = line[1] == 'E';
+    int got = isE ? sscanf(line.c_str() + 3, "%d %39s %79s", &slot, hex, rest)
+                  : sscanf(line.c_str() + 3, "%d %39s %d %d", &slot, hex, &ent, &lay);
+    uint8_t key[16];
+    bool okHex = strlen(hex) == 32;
+    for (int i = 0; okHex && i < 16; i++) { char t[3] = { hex[i * 2], hex[i * 2 + 1], 0 }; char* e; key[i] = strtol(t, &e, 16); if (*e) okHex = false; }
+    if (got < (isE ? 3 : 4) || slot < 0 || slot > 1 || !okHex) { Serial.println(isE ? "@ENG format" : "@DNG format"); return; }
+    if (isE) {
+      uint8_t pw[SEC_MAX]; size_t n = b64decode(rest, pw, SEC_MAX);
+      Serial.println(secSave(slot, key, pw, n) ? "@EOK" : "@ENG save");
+      memset(pw, 0, sizeof pw);
+    } else {
+      size_t len = 0; uint8_t res = secLoad(slot, key, textBuf, len);
+      if (res != 1) { Serial.printf("@DNG %u\n", res); return; }
+      if (ent) textBuf[len++] = '\n';
+      textLen = len; typeMode = 2; layout = lay ? 1 : 0; speed = 0;
+      testRun = true; startTyping = true;
+      Serial.println("@DOK");
+    }
+    memset(key, 0, sizeof key);
+    return;
+  }
+  if (line.startsWith("@X ")) { int s = line.substring(3).toInt(); if (s == 0 || s == 1) secRemove(s); Serial.println("@XOK"); return; }
   if (!line.startsWith("@T ")) return;
   if (typing || startTyping) { Serial.println("@TNG busy"); return; }
   int m, l, sp, ime;
@@ -607,25 +714,33 @@ class WriteCB : public NimBLECharacteristicCallbacks {
         }
         break;
 
-      case 0x50: { // パスワード/PINを登録（slot 0=Windowsパスワード 1=BitLocker PIN。空なら消す）。値は読み出せない
-        if (typing || n < 2 || b[1] > 1 || n - 2 > 40) { notifyErr(2); return; }
-        char key[3] = { 's', (char)('0' + b[1]), 0 };
-        Preferences pr; pr.begin("kbsec", false);
-        if (n > 2) pr.putBytes(key, b + 2, n - 2); else pr.remove(key);
-        pr.end();
-        uint8_t r[3] = { 0x89, b[1], (uint8_t)(n > 2 ? 1 : 0) };
-        notify(r, 3);
+      case 0x52: { // 登録用の鍵（スマホが作った乱数）。保存はしない
+        if (n != 18 || b[1] > 1) return;
+        memcpy(regKey[b[1]], b + 2, 16); regKeyOk[b[1]] = true;
         break;
       }
 
-      case 0x51: { // 登録済みを打つ [slot][enter 0/1][layout]。IMEを通さず生キーで打つ
+      case 0x50: { // パスワード/PINを登録（slot 0=Windowsパスワード 1=BitLocker PIN。空なら消す）
+        if (typing || n < 2 || b[1] > 1 || n - 2 > SEC_MAX) { notifyErr(2); return; }
+        uint8_t slot = b[1], res;
+        if (n == 2) { secRemove(slot); res = 3; }
+        else if (!regKeyOk[slot]) res = 4;                 // 鍵が届いていない＝古いページ
+        else res = secSave(slot, regKey[slot], b + 2, n - 2) ? 1 : 0;
+        memset(regKey[slot], 0, 16); regKeyOk[slot] = false;
+        uint8_t r[3] = { 0x89, slot, res };
+        notify(r, 3);
+        Serial.printf("[秘密] slot%u 登録の結果 %u\n", slot, res);
+        break;
+      }
+
+      case 0x51: { // 登録済みを打つ [slot][enter][layout][鍵16]。鍵で元に戻し、IMEを通さず生キーで打つ
         if (typing || startTyping || receiving) { notifyErr(2); return; }
         if (n < 4 || b[1] > 1) return;
-        char key[3] = { 's', (char)('0' + b[1]), 0 };
-        Preferences pr; pr.begin("kbsec", true);
-        size_t len = pr.getBytes(key, textBuf, 40);
-        pr.end();
-        if (len == 0) { uint8_t r[3] = { 0x89, b[1], 0 }; notify(r, 3); return; }
+        uint8_t slot = b[1];
+        if (n != 20) { uint8_t r[3] = { 0x89, slot, 4 }; notify(r, 3); return; }
+        size_t len = 0;
+        uint8_t res = secLoad(slot, b + 4, textBuf, len);
+        if (res != 1) { uint8_t r[3] = { 0x89, slot, res }; notify(r, 3); return; }
         if (b[2]) textBuf[len++] = '\n';
         textLen = len; typeMode = 2; layout = b[3]; speed = 0;
         startTyping = true;
@@ -671,6 +786,7 @@ void setup() {
   Serial.begin(115200);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   led(0, 0, 8);
+  wipeOldPlain();
 
   Keyboard.onEvent(ARDUINO_USB_HID_KEYBOARD_LED_EVENT, onKeyboardEvent);
   Keyboard.begin();
